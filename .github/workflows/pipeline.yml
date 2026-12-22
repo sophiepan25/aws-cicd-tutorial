@@ -1,0 +1,71 @@
+name: Test and release
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - run: python -m unittest discover -s tests -v
+      - run: python scripts/build.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lambda
+          path: dist/function.zip
+          if-no-files-found: error
+          retention-days: 3
+      - name: Show repository identity options
+        env:
+          OWNER_ID: ${{ github.repository_owner_id }}
+          REPO_ID: ${{ github.repository_id }}
+        run: |
+          echo "Immutable subject: repo:${GITHUB_REPOSITORY_OWNER}@${OWNER_ID}/${GITHUB_REPOSITORY#*/}@${REPO_ID}:ref:refs/heads/main"
+          echo "Legacy subject: repo:${GITHUB_REPOSITORY}:ref:refs/heads/main"
+
+  deploy:
+    needs: test
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && vars.AWS_ROLE_ARN != ''
+    runs-on: ubuntu-latest
+    concurrency: tutorial-lambda
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      FUNCTION_NAME: cicd-greeting
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+          ref: main
+      - name: Reject superseded commits
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - uses: actions/download-artifact@v4
+        with:
+          name: lambda
+          path: dist
+      - uses: aws-actions/configure-aws-credentials@v6.3.3
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: us-west-2
+          role-duration-seconds: 900
+      - name: Deploy the tested archive
+        run: |
+          aws lambda update-function-code --function-name "$FUNCTION_NAME" \
+            --zip-file fileb://dist/function.zip --query CodeSha256
+          aws lambda wait function-updated --function-name "$FUNCTION_NAME"
+      - name: Invoke and verify the commit
+        run: |
+          aws lambda invoke --function-name "$FUNCTION_NAME" \
+            --cli-binary-format raw-in-base64-out --payload '{"name":"CI"}' \
+            dist/response.json --output json > dist/metadata.json
+          python3 scripts/verify.py "$GITHUB_SHA"

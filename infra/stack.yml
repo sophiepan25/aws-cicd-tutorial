@@ -1,0 +1,78 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Private tutorial function and GitHub Actions deployment role
+Parameters:
+  GitHubSubject:
+    Type: String
+    AllowedPattern: 'repo:[A-Za-z0-9_.@-]+/[A-Za-z0-9_.@-]+:ref:refs/heads/main'
+Resources:
+  RuntimeRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: WriteFunctionLogs
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource:
+                  Fn::GetAtt: [FunctionLogs, Arn]
+  FunctionLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName:
+        Fn::Sub: /aws/lambda/${AWS::StackName}
+      RetentionInDays: 3
+  Greeting:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName:
+        Ref: AWS::StackName
+      Runtime: python3.13
+      Handler: index.handler
+      Role:
+        Fn::GetAtt: [RuntimeRole, Arn]
+      Code:
+        ZipFile: |
+          def handler(event, context):
+              return {"revision": "waiting for first deployment"}
+  DeployRole:
+    Type: AWS::IAM::Role
+    Properties:
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated:
+                Fn::Sub: arn:${AWS::Partition}:iam::${AWS::AccountId}:oidc-provider/token.actions.githubusercontent.com
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+                token.actions.githubusercontent.com:sub:
+                  Ref: GitHubSubject
+      Policies:
+        - PolicyName: ReleaseGreeting
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - lambda:UpdateFunctionCode
+                  - lambda:GetFunctionConfiguration
+                  - lambda:InvokeFunction
+                Resource:
+                  Fn::GetAtt: [Greeting, Arn]
+Outputs:
+  RoleArn:
+    Value:
+      Fn::GetAtt: [DeployRole, Arn]
